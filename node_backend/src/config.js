@@ -5,7 +5,7 @@ module.exports = {
   PORT: process.env.PORT || 8000,
   NODE_ENV: process.env.NODE_ENV || 'development',
   GEMINI_API_KEY: (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, ''),
-  GEMINI_MODEL: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim().replace(/^["']|["']$/g, ''),
+  GEMINI_MODEL: (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim().replace(/^["']|["']$/g, ''),
   SEARCH_PROVIDER: (process.env.SEARCH_PROVIDER || 'duckduckgo').trim().toLowerCase(),
   TAVILY_API_KEY: (process.env.TAVILY_API_KEY || '').trim().replace(/^["']|["']$/g, ''),
   MOCK_MODE: (process.env.MOCK_MODE || '').trim().toLowerCase() === 'true' || !(process.env.GEMINI_API_KEY || '').trim(),

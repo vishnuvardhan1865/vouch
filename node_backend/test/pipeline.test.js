@@ -132,7 +132,7 @@ describe('Pipeline Extraction, Verdict & LLM Edge Cases', () => {
   });
 
   it('handles Gemini HTTP 429, 401, 500, empty candidate, timeout, and ECONNRESET cleanly', async () => {
-    const cfg = { GEMINI_MODEL: 'gemini-2.5-flash', GEMINI_API_KEY: 'fake-key' };
+    const cfg = { GEMINI_MODEL: 'gemini-3.5-flash-lite', GEMINI_API_KEY: 'fake-key' };
     await assert.rejects(() => pipeline.callGemini('hi', cfg, createMockRequestFn({ statusCode: 429, body: '{}' })), /HTTP 429/);
     await assert.rejects(() => pipeline.callGemini('hi', cfg, createMockRequestFn({ statusCode: 401, body: '{}' })), /HTTP 401/);
     await assert.rejects(() => pipeline.callGemini('hi', cfg, createMockRequestFn({ statusCode: 500, body: '{}' })), /HTTP 500/);
