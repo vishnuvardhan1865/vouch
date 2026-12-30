@@ -1,0 +1,26 @@
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Dependencies
+node_modules/
+
+# Local configuration & secrets
+.env
+
+# SQLite local database
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+
+# OS metadata
+.DS_Store
+Thumbs.db
