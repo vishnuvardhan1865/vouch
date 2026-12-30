@@ -63,7 +63,8 @@ function parseDuckDuckGoResults(html, maxResults = 4) {
 }
 
 /**
- * Searches the web using DuckDuckGo or Tavily API.
+ * Searches the web using Tavily or DuckDuckGo, automatically falling back
+ * to the official Wikipedia API (zero key, cloud-friendly) when primary search returns empty.
  */
 async function searchWeb(query, maxResults = 4, options = {}) {
   const cleanQuery = typeof query === 'string' ? query.trim() : '';
@@ -72,11 +73,86 @@ async function searchWeb(query, maxResults = 4, options = {}) {
   const provider = options.provider || config.SEARCH_PROVIDER;
   const tavilyKey = options.tavilyApiKey !== undefined ? options.tavilyApiKey : config.TAVILY_API_KEY;
   const requestFn = options.requestFn || https.request;
+  const enableWikiFallback = options.enableWikiFallback !== false;
 
+  let results = [];
   if (provider === 'tavily' && tavilyKey) {
-    return searchTavily(cleanQuery, limit, tavilyKey, requestFn);
+    results = await searchTavily(cleanQuery, limit, tavilyKey, requestFn);
+  } else {
+    results = await searchDuckDuckGo(cleanQuery, limit, requestFn);
   }
-  return searchDuckDuckGo(cleanQuery, limit, requestFn);
+
+  if (results.length === 0 && enableWikiFallback) {
+    results = await searchWikipedia(cleanQuery, limit, requestFn);
+  }
+
+  return results;
+}
+
+function searchWikipedia(query, maxResults, requestFn = https.request) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+
+    const encoded = encodeURIComponent(query);
+    const options = {
+      hostname: 'en.wikipedia.org',
+      port: 443,
+      path: `/w/api.php?action=query&list=search&srsearch=${encoded}&srlimit=${maxResults}&format=json&utf8=1`,
+      method: 'GET',
+      headers: {
+        'User-Agent': 'VouchFactChecker/2.0 (https://vouch-fact-checker.onrender.com)'
+      },
+      timeout: 6000
+    };
+
+    let req;
+    try {
+      req = requestFn(options, (res) => {
+        if (!res || res.statusCode < 200 || res.statusCode >= 300) {
+          res?.resume?.();
+          return finish([]);
+        }
+        let body = '';
+        res.on('data', chunk => { body += chunk; });
+        res.on('error', () => finish([]));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(body);
+            const items = Array.isArray(parsed?.query?.search) ? parsed.query.search : [];
+            const results = items
+              .map(item => {
+                const title = typeof item?.title === 'string' ? item.title.trim() : '';
+                if (!title) return null;
+                const url = sanitizeUrl(`https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_'))}`);
+                if (!url) return null;
+                return {
+                  title: `${title} - Wikipedia`,
+                  url,
+                  snippet: stripHtml(item.snippet || '')
+                };
+              })
+              .filter(Boolean)
+              .slice(0, maxResults);
+            finish(results);
+          } catch {
+            finish([]);
+          }
+        });
+      });
+    } catch {
+      return finish([]);
+    }
+
+    req.on('error', () => finish([]));
+    req.on('timeout', () => { req.destroy?.(); finish([]); });
+    req.end();
+  });
 }
 
 function searchTavily(query, maxResults, apiKey, requestFn = https.request) {
@@ -200,6 +276,7 @@ function searchDuckDuckGo(query, maxResults, requestFn = https.request) {
 
 module.exports = {
   searchWeb,
+  searchWikipedia,
   sanitizeUrl,
   decodeHtmlEntities,
   stripHtml,

@@ -103,19 +103,21 @@ describe('Pipeline Extraction, Verdict & LLM Edge Cases', () => {
     assert.equal(geminiCalled, false);
   });
 
-  it('returns NOT_SURE when Gemini times out and search returns no evidence', async () => {
+  it('returns NOT_SURE and does NOT cache when Gemini times out and search returns no evidence', async () => {
+    let cacheWritten = false;
     const res = await pipeline.verifySingleClaim(
       { id: 'c1', claim_text: 'Some obscure verifiable statement here.', original_sentence: 'Some obscure verifiable statement here.' },
       () => {},
       {
         config: { MOCK_MODE: false, GEMINI_API_KEY: 'test-key' },
         getCachedClaim: async () => null,
-        setCachedClaim: async () => {},
+        setCachedClaim: async () => { cacheWritten = true; },
         searchWeb: async () => [],
         callGemini: async () => { throw new Error('Gemini timeout'); }
       }
     );
     assert.equal(res.verdict, 'NOT_SURE');
+    assert.equal(cacheWritten, false);
     assert.deepEqual(res.sources, []);
   });
 
@@ -184,7 +186,7 @@ describe('Search Provider & URL Sanitization Edge Cases', () => {
   });
 
   it('handles Tavily HTTP 429, malformed JSON, empty results, timeout, and network error', async () => {
-    const opts = (sc) => ({ provider: 'tavily', tavilyApiKey: 'k', requestFn: createMockRequestFn(sc) });
+    const opts = (sc) => ({ provider: 'tavily', tavilyApiKey: 'k', enableWikiFallback: false, requestFn: createMockRequestFn(sc) });
     assert.deepEqual(await search.searchWeb('test', 3, opts({ statusCode: 429, body: '' })), []);
     assert.deepEqual(await search.searchWeb('test', 3, opts({ statusCode: 200, body: '{bad' })), []);
     assert.deepEqual(await search.searchWeb('test', 3, opts({ statusCode: 200, body: '{"results":[]}' })), []);
@@ -193,9 +195,35 @@ describe('Search Provider & URL Sanitization Edge Cases', () => {
   });
 
   it('handles DuckDuckGo HTTP 503, timeout, and network error gracefully', async () => {
-    const opts = (sc) => ({ provider: 'duckduckgo', requestFn: createMockRequestFn(sc) });
+    const opts = (sc) => ({ provider: 'duckduckgo', enableWikiFallback: false, requestFn: createMockRequestFn(sc) });
     assert.deepEqual(await search.searchWeb('test', 3, opts({ statusCode: 503, body: '' })), []);
     assert.deepEqual(await search.searchWeb('test', 3, opts({ timeout: true })), []);
     assert.deepEqual(await search.searchWeb('test', 3, opts({ error: 'ECONNREFUSED' })), []);
+  });
+
+  it('falls back to official Wikipedia API when DuckDuckGo returns no results', async () => {
+    let callCount = 0;
+    const fakeReq = (options, cb) => {
+      callCount += 1;
+      if (options.hostname === 'html.duckduckgo.com') {
+        return createMockRequestFn({ statusCode: 200, body: '<html>CAPTCHA</html>' })(options, cb);
+      }
+      return createMockRequestFn({
+        statusCode: 200,
+        body: JSON.stringify({
+          query: {
+            search: [
+              { title: 'New Delhi', snippet: '<span class="searchmatch">New Delhi</span> is the capital of India.' }
+            ]
+          }
+        })
+      })(options, cb);
+    };
+
+    const res = await search.searchWeb('capital of India', 3, { provider: 'duckduckgo', requestFn: fakeReq });
+    assert.equal(callCount, 2);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].url, 'https://en.wikipedia.org/wiki/New_Delhi');
+    assert.match(res[0].snippet, /capital of India/i);
   });
 });
