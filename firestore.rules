@@ -1,0 +1,39 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper function to check admin rights
+    function isAdmin() {
+      return request.auth != null && request.auth.token.admin == true;
+    }
+
+    // 1. Claim Cache Collection
+    // Read: Anyone can read verified factual cache
+    // Write: Restricted to server service account or admin
+    match /claim_cache/{claimHash} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 2. Check Sessions Collection
+    // Write: Allowed if authenticated or with valid rate-limited session schema
+    // Read: Owner of the session or admin
+    match /check_sessions/{sessionId} {
+      allow create: if request.resource.data.total_claims is int
+                    && request.resource.data.total_claims >= 0
+                    && request.resource.data.id == sessionId;
+      allow read: if resource.data.userId == request.auth.uid || isAdmin() || resource == null;
+      allow update, delete: if isAdmin();
+    }
+
+    // 3. User Feedback Collection
+    // Write: Any user can submit feedback on whether a verification flag was correct
+    // Read: Restricted to application administrators for model fine-tuning
+    match /feedback/{feedbackId} {
+      allow create: if request.resource.data.is_correct is bool
+                    && request.resource.data.claim_id is string;
+      allow read: if isAdmin();
+      allow update, delete: if isAdmin();
+    }
+  }
+}

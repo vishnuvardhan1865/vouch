@@ -1,0 +1,19 @@
+# Core Backend Framework
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+pydantic>=2.6.0
+pydantic-settings>=2.2.0
+
+# HTTP & Async Network Requests
+httpx>=0.27.0
+
+# Environment Variables
+python-dotenv>=1.0.1
+
+# Default Web Search (Free, zero API key required)
+ddgs>=9.16.0
+duckduckgo-search>=6.0.0
+
+# Testing
+pytest>=8.1.0
+pytest-asyncio>=0.23.0
