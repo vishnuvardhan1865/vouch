@@ -25,6 +25,17 @@
   <script type="text/babel">
     const { useState, useEffect, useRef } = React;
 
+    function safeUrl(rawUrl) {
+      if (!rawUrl || typeof rawUrl !== "string") return "";
+      try {
+        const parsed = new URL(rawUrl.trim());
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+        return parsed.toString();
+      } catch {
+        return "";
+      }
+    }
+
     function App() {
       const [inputText, setInputText] = useState("");
       const [question, setQuestion] = useState("");
@@ -32,87 +43,167 @@
       const [progress, setProgress] = useState({ percent: 0, text: "" });
       const [claims, setClaims] = useState([]);
       const [history, setHistory] = useState([]);
+      const [historyError, setHistoryError] = useState("");
+      const [errorMsg, setErrorMsg] = useState("");
       const [activeTab, setActiveTab] = useState("checker"); // 'checker' | 'analytics' | 'architecture'
       const [filterVerdict, setFilterVerdict] = useState("ALL");
+      const abortRef = useRef(null);
 
       // Load Recent Cloud/Local Session History
       const fetchHistory = async () => {
         try {
+          setHistoryError("");
           const res = await fetch("/api/history");
-          if (res.ok) {
-            const data = await res.json();
-            setHistory(data.sessions || []);
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || `Server returned ${res.status}`);
           }
+          const data = await res.json();
+          setHistory(Array.isArray(data.sessions) ? data.sessions : []);
         } catch (e) {
-          console.log("History fetch fallback:", e.message);
+          setHistoryError("Could not load session history right now.");
+          console.warn("History fetch error:", e.message);
         }
       };
 
       useEffect(() => {
         fetchHistory();
+        return () => {
+          if (abortRef.current) abortRef.current.abort();
+        };
       }, []);
 
-      const runVerification = () => {
-        if (!inputText.trim()) return;
+      const clearAll = () => {
+        if (abortRef.current) {
+          abortRef.current.abort();
+          abortRef.current = null;
+        }
+        setInputText("");
+        setQuestion("");
+        setClaims([]);
+        setErrorMsg("");
+        setIsChecking(false);
+        setProgress({ percent: 0, text: "" });
+      };
+
+      const runVerification = async () => {
+        if (!inputText.trim() || isChecking) return;
+        if (abortRef.current) abortRef.current.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+
         setIsChecking(true);
         setClaims([]);
-        setProgress({ percent: 10, text: "Extracting atomic factual claims via Gemini NLP..." });
+        setErrorMsg("");
+        setProgress({ percent: 10, text: "Connecting to verification pipeline..." });
 
-        fetch("/check", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: inputText, question, detector_enabled: true })
-        }).then(response => {
+        let receivedDone = false;
+        let receivedError = false;
+
+        try {
+          const response = await fetch("/check", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+            body: JSON.stringify({ text: inputText, question: question.trim() || null, detector_enabled: true }),
+            signal: controller.signal
+          });
+
+          if (!response.ok) {
+            const errJson = await response.json().catch(() => ({}));
+            throw new Error(errJson.error || errJson.detail || `Server returned HTTP ${response.status}`);
+          }
+
+          if (!response.body || typeof response.body.getReader !== "function") {
+            throw new Error("Streaming response is not supported in this browser.");
+          }
+
           const reader = response.body.getReader();
           const decoder = new TextDecoder("utf-8");
           let buffer = "";
 
-          function processChunk({ done, value }) {
-            if (done) {
-              setIsChecking(false);
-              setProgress({ percent: 100, text: "Verification complete!" });
-              fetchHistory();
-              return;
-            }
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
 
             buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n\n");
-            buffer = lines.pop();
+            const blocks = buffer.split("\n\n");
+            buffer = blocks.pop();
 
-            for (const block of lines) {
-              const eventMatch = block.match(/event:\s*(\w+)/);
-              const dataMatch = block.match(/data:\s*(.+)/);
-              if (eventMatch && dataMatch) {
-                const eventName = eventMatch[1];
-                try {
-                  const eventData = JSON.parse(dataMatch[1]);
-                  handleSseEvent(eventName, eventData);
-                } catch (e) {}
+            for (const block of blocks) {
+              const parsed = parseSseBlock(block);
+              if (parsed) {
+                if (parsed.event === "done") receivedDone = true;
+                if (parsed.event === "error") receivedError = true;
+                handleSseEvent(parsed.event, parsed.data);
               }
             }
-            reader.read().then(processChunk);
           }
-          reader.read().then(processChunk);
-        }).catch(err => {
+
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            const parsed = parseSseBlock(buffer);
+            if (parsed) {
+              if (parsed.event === "done") receivedDone = true;
+              if (parsed.event === "error") receivedError = true;
+              handleSseEvent(parsed.event, parsed.data);
+            }
+          }
+
+          if (!receivedDone && !receivedError) {
+            throw new Error("Connection closed unexpectedly before verification completed.");
+          }
+          if (receivedDone) {
+            fetchHistory();
+          }
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          setErrorMsg(err.message || "Could not check this text right now. Please try again.");
+        } finally {
+          if (abortRef.current === controller) {
+            abortRef.current = null;
+          }
           setIsChecking(false);
-          alert("Error: " + err.message);
-        });
+        }
+      };
+
+      const parseSseBlock = (block) => {
+        const lines = block.split("\n");
+        let eventName = "message";
+        const dataLines = [];
+        for (const line of lines) {
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) return null;
+        try {
+          return { event: eventName, data: JSON.parse(dataLines.join("\n")) };
+        } catch {
+          return null;
+        }
       };
 
       const handleSseEvent = (event, data) => {
-        if (event === "claims_extracted") {
-          setProgress({ percent: 30, text: `Extracted ${data.total} factual claims to verify.` });
-        } else if (event === "checking_claim") {
+        if (event === "error") {
+          setErrorMsg((data && data.message) || "Verification failed on the server.");
+        } else if (event === "claims_extracted") {
+          setProgress({ percent: 30, text: `Extracted ${data.total} factual claim${data.total === 1 ? "" : "s"} to verify.` });
+        } else if (event === "progress") {
           setProgress(prev => ({
-            percent: Math.min(prev.percent + 15, 85),
-            text: `Investigating: "${data.claim_text.substring(0, 45)}..."`
+            ...prev,
+            percent: typeof data.percentage === "number" ? data.percentage : prev.percent
+          }));
+        } else if (event === "checking_claim") {
+          const snippet = typeof data.claim_text === "string" ? data.claim_text.substring(0, 45) : "";
+          setProgress(prev => ({
+            percent: Math.min(prev.percent + 10, 90),
+            text: `Investigating: "${snippet}..."`
           }));
         } else if (event === "claim_step") {
-          setProgress(prev => ({ ...prev, text: data.step }));
+          setProgress(prev => ({ ...prev, text: data.step || prev.text }));
         } else if (event === "claim_result") {
           setClaims(prev => [...prev, data]);
         } else if (event === "done") {
-          setProgress({ percent: 100, text: `Done! Analyzed in ${data.duration_seconds}s.` });
+          setProgress({ percent: 100, text: `Done! Analyzed in ${data.duration_seconds ?? 0}s.` });
         }
       };
 
@@ -212,7 +303,7 @@
 
                       <div className="flex gap-2">
                         <button 
-                          onClick={() => { setInputText(""); setClaims([]); }}
+                          onClick={clearAll}
                           className="px-3 py-1.5 text-xs font-semibold rounded-lg text-slate-400 hover:text-slate-200 bg-slate-900 hover:bg-slate-800 border border-slate-800 transition"
                         >
                           Clear
@@ -234,6 +325,14 @@
                       </div>
                     </div>
                   </div>
+
+                  {/* Dismissible Inline Error Banner */}
+                  {errorMsg && (
+                    <div role="alert" aria-live="assertive" className="bg-rose-950/50 border border-rose-800 rounded-xl p-3.5 text-xs text-rose-200 flex items-center justify-between">
+                      <span>{errorMsg}</span>
+                      <button type="button" onClick={() => setErrorMsg("")} className="ml-3 text-rose-300 hover:text-white font-bold" aria-label="Dismiss error">&times;</button>
+                    </div>
+                  )}
 
                   {/* Streaming Progress Bar */}
                   {isChecking && (
@@ -296,7 +395,13 @@
                       {filteredClaims.length === 0 ? (
                         <div className="h-full flex flex-col items-center justify-center text-slate-500 text-sm py-16">
                           <svg className="w-12 h-12 text-slate-700 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
-                          <span>{isChecking ? "Analyzing claims live..." : "Paste an AI response to see atomic verifications."}</span>
+                          <span>
+                            {isChecking
+                              ? "Analyzing claims live..."
+                              : claims.length > 0
+                              ? `No claims match filter "${filterVerdict}".`
+                              : "Paste an AI response to see atomic verifications."}
+                          </span>
                         </div>
                       ) : (
                         filteredClaims.map((c, i) => (
@@ -334,11 +439,15 @@
                             {c.sources && c.sources.length > 0 && (
                               <div className="space-y-1">
                                 <span className="text-[10px] uppercase font-bold text-slate-500">Corroborating Evidence:</span>
-                                {c.sources.map((s, si) => (
-                                  <div key={si} className="text-xs text-slate-400 truncate">
-                                    • <a href={s.url} target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline">{s.title || s.url}</a>
-                                  </div>
-                                ))}
+                                {c.sources.map((s, si) => {
+                                  const href = safeUrl(s && s.url);
+                                  if (!href) return null;
+                                  return (
+                                    <div key={si} className="text-xs text-slate-400 truncate">
+                                      • <a href={href} target="_blank" rel="noopener noreferrer" className="text-indigo-400 hover:underline">{s.title || href}</a>
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
                           </div>
@@ -363,6 +472,10 @@
                   </button>
                 </div>
 
+                {historyError && (
+                  <div role="alert" className="bg-rose-950/50 border border-rose-800 rounded-lg p-3 text-xs text-rose-200">{historyError}</div>
+                )}
+
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs text-slate-300">
                     <thead className="bg-slate-900 text-slate-400 uppercase font-mono">
@@ -378,15 +491,15 @@
                       {history.length === 0 ? (
                         <tr><td colSpan="5" className="p-4 text-center text-slate-500">No session history logged yet. Run a check!</td></tr>
                       ) : (
-                        history.map(s => (
-                          <tr key={s.id} className="hover:bg-slate-900/50">
-                            <td className="p-3 font-mono text-slate-400">{s.id?.substring(0, 8)}...</td>
-                            <td className="p-3 truncate max-w-xs">{s.input_text?.substring(0, 60)}...</td>
-                            <td className="p-3 font-semibold">{s.total_claims}</td>
+                        history.map((s, idx) => (
+                          <tr key={s.id || idx} className="hover:bg-slate-900/50">
+                            <td className="p-3 font-mono text-slate-400">{typeof s.id === "string" ? s.id.substring(0, 8) : "unknown"}...</td>
+                            <td className="p-3 truncate max-w-xs">{typeof s.input_text === "string" ? s.input_text.substring(0, 60) : "(no snippet)"}...</td>
+                            <td className="p-3 font-semibold">{s.total_claims ?? 0}</td>
                             <td className="p-3">
-                              <span className="text-emerald-400 font-bold">{s.correct}</span> / 
-                              <span className="text-rose-400 font-bold mx-1">{s.wrong}</span> / 
-                              <span className="text-amber-400 font-bold">{s.not_sure}</span>
+                              <span className="text-emerald-400 font-bold">{s.correct ?? 0}</span> / 
+                              <span className="text-rose-400 font-bold mx-1">{s.wrong ?? 0}</span> / 
+                              <span className="text-amber-400 font-bold">{s.not_sure ?? 0}</span>
                             </td>
                             <td className="p-3 font-mono text-slate-400">{s.duration_seconds}s</td>
                           </tr>

@@ -56,6 +56,9 @@
   let accumulatedClaims = [];
   let lastIssues = null; // store last WRONG/NOT_SURE claims for "View issues"
   let lastOriginalText = "";
+  let activeAbortController = null;
+  let receivedDone = false;
+  let receivedError = false;
 
   // ---------------------------------------------------------------------------
   // 1. Textarea Character Counter & Backdrop Synchronization
@@ -123,7 +126,7 @@
   }
 
   function showCheckedBadge() {
-    if (checkedStatusIndicator && !hideCheckedBadgeSetting.checked) {
+    if (checkedStatusIndicator && !(hideCheckedBadgeSetting && hideCheckedBadgeSetting.checked)) {
       checkedStatusIndicator.style.display = "inline-flex";
       const span = checkedStatusIndicator.querySelector("span");
       if (span) span.textContent = "All correct";
@@ -148,6 +151,11 @@
 
   if (closePanelBtn) closePanelBtn.addEventListener("click", closeSlidePanel);
   if (panelBackdrop) panelBackdrop.addEventListener("click", closeSlidePanel);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && slidePanel && slidePanel.classList.contains("open")) {
+      closeSlidePanel();
+    }
+  });
 
   function hideNotification() {
     if (statusNotification) {
@@ -179,6 +187,10 @@
 
   if (clearBtn) {
     clearBtn.addEventListener("click", () => {
+      if (activeAbortController) {
+        activeAbortController.abort();
+        activeAbortController = null;
+      }
       aiAnswerInput.value = "";
       if (aiQuestionInput) aiQuestionInput.value = "";
       updateCharCount();
@@ -212,7 +224,7 @@
     let escaped = escapeHtml(rawText);
 
     issues.forEach((issue) => {
-      const sentence = issue.sentence ? issue.sentence.trim() : "";
+      const sentence = (issue.sentence || issue.original_sentence || "").trim();
       if (!sentence) return;
 
       const escapedSentence = escapeHtml(sentence);
@@ -247,17 +259,21 @@
     let sourcesHtml = "";
     if (claim.sources && claim.sources.length > 0) {
       const items = claim.sources
-        .map(
-          (s) =>
-            `<a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer" class="source-link" title="${escapeHtml(s.title)}">${escapeHtml(s.title || s.url)}</a>`
-        )
+        .map((s) => {
+          const safe = safeUrl(s && s.url);
+          if (!safe) return "";
+          return `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer" class="source-link" title="${escapeHtml(s.title || safe)}">${escapeHtml(s.title || safe)}</a>`;
+        })
+        .filter(Boolean)
         .join("");
-      sourcesHtml = `
+      if (items) {
+        sourcesHtml = `
         <div class="alert-sources">
           <span class="sources-heading">Source:</span>
           ${items}
         </div>
       `;
+      }
     }
 
     let correctionHtml = "";
@@ -274,7 +290,7 @@
         ${iconSvg}
         <span>${escapeHtml(claim.verdict)}</span>
       </div>
-      <div class="alert-sentence">"${escapeHtml(claim.sentence || claim.claim_text)}"</div>
+      <div class="alert-sentence">"${escapeHtml(claim.sentence || claim.original_sentence || claim.claim_text)}"</div>
       <div class="explanation" style="display:none;">
         <p class="alert-reason">${escapeHtml(claim.reason || verdictLabel)}</p>
         ${correctionHtml}
@@ -383,6 +399,9 @@
 
       if (isChecking) return;
       isChecking = true;
+      receivedDone = false;
+      receivedError = false;
+      activeAbortController = new AbortController();
 
       // Update button & progress state
       if (checkBtn) checkBtn.disabled = true;
@@ -409,11 +428,16 @@
           Accept: "text/event-stream",
         },
         body: JSON.stringify(requestPayload),
+        signal: activeAbortController.signal,
       });
 
       if (!response.ok) {
         const errJson = await response.json().catch(() => ({}));
-        throw new Error(errJson.detail || `Server returned ${response.status}`);
+        throw new Error(errJson.detail || errJson.error || `Server returned ${response.status}`);
+      }
+
+      if (!response.body || typeof response.body.getReader !== "function") {
+        throw new Error("Streaming response not supported by this browser.");
       }
 
       const reader = response.body.getReader();
@@ -432,7 +456,20 @@
           parseServerEvent(rawEvent, text);
         }
       }
+
+      // Flush remaining buffered event if stream closed without trailing \n\n
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        parseServerEvent(buffer, text);
+      }
+
+      if (!receivedDone && !receivedError) {
+        throw new Error("Connection closed before verification finished.");
+      }
     } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
       console.error("Verification error:", err);
       if (progressText) {
         progressText.textContent = "Couldn't check this right now, please try again";
@@ -443,6 +480,7 @@
       showNotification("Couldn't check this right now, please try again.", "error");
     } finally {
       // Guaranteed reset of loading and button state even on network/parse failure
+      activeAbortController = null;
       isChecking = false;
       if (checkBtn) checkBtn.disabled = false;
       if (checkBtnText) checkBtnText.textContent = "Check text";
@@ -477,11 +515,13 @@
       const data = JSON.parse(dataStr);
 
       if (eventType === "error") {
+        receivedError = true;
         console.error("Server stream error:", data.message);
         showNotification(data.message || "Couldn't check this right now, please try again.", "error");
       } else if (eventType === "start") {
         currentSessionId = data.session_id;
-        if (progressText) progressText.textContent = `Checking ${data.checkable} claims...`;
+        const count = data.checkable !== undefined ? data.checkable : data.total_claims;
+        if (progressText) progressText.textContent = `Checking ${count ?? 0} claims...`;
       } else if (eventType === "progress") {
         if (progressText) progressText.textContent = `Checked ${data.current} of ${data.total} claims`;
         if (progressPercent) progressPercent.textContent = `${data.percentage}%`;
@@ -489,6 +529,7 @@
       } else if (eventType === "claim_result") {
         accumulatedClaims.push(data);
       } else if (eventType === "done") {
+        receivedDone = true;
         finishVerification(originalText);
       }
     } catch (e) {
@@ -522,6 +563,20 @@
       showCheckedBadge();
       closeSlidePanel();
       highlightBackdrop.innerHTML = "";
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Utility: Safe URL Validation (Prevents javascript:/data: XSS)
+  // ---------------------------------------------------------------------------
+  function safeUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      return parsed.toString();
+    } catch {
+      return "";
     }
   }
 
