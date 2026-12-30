@@ -5,11 +5,38 @@ const search = require('../src/search');
 const { createMockRequestFn } = require('./helpers');
 
 describe('Pipeline Extraction, Verdict & LLM Edge Cases', () => {
-  it('returns empty array for empty, whitespace, or fragment text', () => {
+  it('returns empty array for empty, whitespace, or single-word fragment text', () => {
     assert.deepEqual(pipeline.mockClaimExtraction(''), []);
     assert.deepEqual(pipeline.mockClaimExtraction('   \n\t  '), []);
     assert.deepEqual(pipeline.mockClaimExtraction('Paris'), []);
     assert.deepEqual(pipeline.mockClaimExtraction('Yes.'), []);
+  });
+
+  it('extracts and deterministically verifies short math equations and short facts', async () => {
+    assert.equal(pipeline.mockClaimExtraction('2*2=10').length, 1);
+    assert.equal(pipeline.mockClaimExtraction('pi is 4').length, 1);
+
+    const wrongMath = await pipeline.verifySingleClaim(
+      { id: 'm1', claim_text: '2*2=10', original_sentence: '2*2=10' },
+      () => {},
+      { config: { MOCK_MODE: true }, getCachedClaim: async () => null }
+    );
+    assert.equal(wrongMath.verdict, 'WRONG');
+    assert.match(wrongMath.correction, /4/);
+
+    const okMath = await pipeline.verifySingleClaim(
+      { id: 'm2', claim_text: '3 × 4 = 12', original_sentence: '3 × 4 = 12' },
+      () => {},
+      { config: { MOCK_MODE: true }, getCachedClaim: async () => null }
+    );
+    assert.equal(okMath.verdict, 'CORRECT');
+
+    const divZero = await pipeline.verifySingleClaim(
+      { id: 'm3', claim_text: '5 / 0 = 0', original_sentence: '5 / 0 = 0' },
+      () => {},
+      { config: { MOCK_MODE: true }, getCachedClaim: async () => null }
+    );
+    assert.equal(divZero.verdict, 'WRONG');
   });
 
   it('filters out opinions, greetings, advice, and predictions in mixed text', () => {

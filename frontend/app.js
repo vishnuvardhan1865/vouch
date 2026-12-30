@@ -548,7 +548,16 @@
     lastIssues = issues;
     lastOriginalText = originalText;
 
-    if (issues.length > 0) {
+    if (accumulatedClaims.length === 0) {
+      if (viewIssuesBtn) {
+        viewIssuesBtn.style.display = "none";
+        viewIssuesBtn.setAttribute("aria-expanded", "false");
+      }
+      hideCheckedBadge();
+      closeSlidePanel();
+      highlightBackdrop.innerHTML = "";
+      showNotification("No checkable factual claims found in this text.", "info");
+    } else if (issues.length > 0) {
       if (viewIssuesBtn) {
         viewIssuesBtn.style.display = "";
         viewIssuesBtn.textContent = `View issues (${issues.length})`;
